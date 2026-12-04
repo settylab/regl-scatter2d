@@ -45,7 +45,7 @@ scatter(
 
 Option | Default | Description
 ---|---|---
-`positions`, `points` | `[]` | An array of the unrolled xy coordinates of the points as `[x,y, x,y, ...points]` or array of points `[[x,y], [x,y], ...points]`. Can be an object with `{x: [...xValues], y: [...yValues]}` planar values. For more precise memory control, like in matrix case, `x` or `y` can be an object of the form `{x: {buffer: reglBuffer, offset: value}}`, then the `reglBuffer` will be reused.
+`positions`, `points` | `[]` | An array of the unrolled xy coordinates of the points as `[x,y, x,y, ...points]` or array of points `[[x,y], [x,y], ...points]`. Can be an object with `{x: [...xValues], y: [...yValues]}` planar values. With `Float32Array`s, `{x, y, count, rev}` uploads x and y as they are, without interleaving: each source `ArrayBuffer` is cut into GPU segments of `createScatter.xySegment` bytes (64 MB), views of one buffer share them, and the same bytes at the same `rev` (a revision of the data, any value) are never uploaded twice, whatever view objects are given; `count` defaults to the shorter length. For more precise memory control, like in matrix case, `x` or `y` can be an object of the form `{x: {buffer: reglBuffer, offset: value}}`, then the `reglBuffer` will be reused.
 `size`, `sizes` | `12` | Number or array with marker sizes in pixels. Array length should correspond to `positions`.
 `borderSize`, `borderSizes` | `1` | Number or array with border sizes in pixels. Array length should correspond to `positions`.
 `color`, `colors` | `'black'` | Color or array with colors. Each color can be a css color string or an array with float `0..1` values.

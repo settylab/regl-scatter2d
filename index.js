@@ -2,7 +2,15 @@
 
 var Scatter = require('./scatter')
 
-module.exports = function (regl, options) {
+module.exports = createScatter
+
+// size in bytes of a GPU segment of {x, y} typed positions
+Object.defineProperty(createScatter, 'xySegment', {
+	get: function () { return Scatter.xySegment },
+	set: function (v) { Scatter.xySegment = v }
+})
+
+function createScatter (regl, options) {
 	var scatter = new Scatter(regl, options)
 
 	var render = scatter.render.bind(scatter)

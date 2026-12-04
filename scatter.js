@@ -69,6 +69,8 @@ function Scatter (regl, options) {
 		paletteTexture,
 		maxColors,
 		maxSize,
+		// GPU segments of {x, y} typed positions, per source ArrayBuffer
+		xyPool: new Map(),
 		canvas: gl.canvas
 	})
 
@@ -101,12 +103,12 @@ function Scatter (regl, options) {
 				stride: 8,
 				offset: 4
 			},
-			xFract: (ctx, prop) => prop.xAttr ? { constant: [0, 0] } : {
+			xFract: (ctx, prop) => prop.xAttr || prop.fractZero ? { constant: [0, 0] } : {
 				buffer: prop.positionFractBuffer,
 				stride: 8,
 				offset: 0
 			},
-			yFract: (ctx, prop) => prop.yAttr ? { constant: [0, 0] } : {
+			yFract: (ctx, prop) => prop.yAttr || prop.fractZero ? { constant: [0, 0] } : {
 				buffer: prop.positionFractBuffer,
 				stride: 8,
 				offset: 4
@@ -114,32 +116,32 @@ function Scatter (regl, options) {
 			size: (ctx, prop) => prop.size.length ? {
 				buffer: prop.sizeBuffer,
 				stride: 2,
-				offset: 0
+				offset: 2 * (prop.at || 0)
 			} : {
 				constant: [ Math.round(prop.size * 255 / this.maxSize) ]
 			},
 			borderSize: (ctx, prop) => prop.borderSize.length ? {
 				buffer: prop.sizeBuffer,
 				stride: 2,
-				offset: 1
+				offset: 1 + 2 * (prop.at || 0)
 			} : {
 				constant: [ Math.round(prop.borderSize * 255 / this.maxSize) ]
 			},
 			colorId: (ctx, prop) => prop.color.length ? {
 				buffer: prop.colorBuffer,
 				stride: this.tooManyColors ? 8 : 4,
-				offset: 0
+				offset: (this.tooManyColors ? 8 : 4) * (prop.at || 0)
 			} : {
 				constant: this.tooManyColors ? palette.slice(prop.color * 4, prop.color * 4 + 4) : [ prop.color ]
 			},
 			borderColorId: (ctx, prop) => prop.borderColor.length ? {
 				buffer: prop.colorBuffer,
 				stride: this.tooManyColors ? 8 : 4,
-				offset: this.tooManyColors ? 4 : 2
+				offset: (this.tooManyColors ? 4 : 2) + (this.tooManyColors ? 8 : 4) * (prop.at || 0)
 			} : {
 				constant: this.tooManyColors ? palette.slice(prop.borderColor * 4, prop.borderColor * 4 + 4) : [ prop.borderColor ]
 			},
-			isActive: (ctx, prop) => prop.activation === true ? { constant: [1] } : prop.activation ? prop.activation : { constant: [0] }
+			isActive: (ctx, prop) => prop.activation === true ? { constant: [1] } : prop.activation ? (prop.at ? { buffer: prop.activation, offset: prop.at } : prop.activation) : { constant: [0] }
 		},
 
 		blend: {
@@ -289,6 +291,32 @@ Scatter.prototype.getMarkerDrawOptions = function(markerId, group, elements) {
 	let { range, tree, viewport, activation, selectionBuffer, count } = group
 	let { regl } = this
 
+	// a group whose {x, y} typed positions lie in several GPU segments is drawn
+	// piece by piece, in point order (elements are split by piece)
+	if (!tree && group.pieces) {
+		return group.pieces.map(piece => {
+			let over = {
+				markerTexture: this.markerTextures[markerId],
+				activation: activation[markerId],
+				xAttr: piece.xAttr,
+				yAttr: piece.yAttr,
+				at: piece.at,
+				count: piece.count,
+				offset: 0
+			}
+			if (elements) {
+				let els = []
+				for (let i = 0; i < elements.length; i++) {
+					let id = elements[i] - piece.at
+					if (id >= 0 && id < piece.count) els.push(id)
+				}
+				over.elements = els
+				over.count = els.length
+			}
+			return Object.assign({}, group, over)
+		}).filter(o => o.count > 0)
+	}
+
 	// direct points
 	if (!tree) {
 		// if elements array - draw unclustered points
@@ -326,7 +354,17 @@ Scatter.prototype.getMarkerDrawOptions = function(markerId, group, elements) {
 			let id = elements[i]
 			data[id] = mask ? mask[id] : 1
 		}
-		selectionBuffer.subdata(data)
+		// the selection buffer is allocated on the first draw with elements,
+		// not with every positions update
+		if (group.selectionSize !== count) {
+			selectionBuffer({
+				data: data,
+				type: 'uint8',
+				usage: 'stream'
+			})
+			group.selectionSize = count
+		}
+		else selectionBuffer.subdata(data)
 	}
 
 	for (let l = lod.length; l--;) {
@@ -351,6 +389,14 @@ Scatter.prototype.update = function (...args) {
 	if (args.length === 1 && Array.isArray(args[0])) args = args[0]
 
 	let { groups, gl, regl, maxSize, maxColors, palette } = this
+
+	// a group whose typed positions are given again in another slot (the passes
+	// were reordered) moves there with its buffers, so nothing is uploaded again
+	let moved = rematchGroups(groups, args)
+	if (moved) groups = moved
+
+	// upload what the {x, y} typed positions of this update need
+	let hasXY = this.syncXY(groups, args)
 
 	this.groups = groups = args.map((options, i) => {
 		let group = groups[i]
@@ -478,6 +524,28 @@ Scatter.prototype.update = function (...args) {
 				let { snap } = group
 				let { positionBuffer, positionFractBuffer, selectionBuffer } = group
 
+				// x and y as typed arrays ({x, y, count, rev}): syncXY has uploaded
+				// them, and the draw reads them at their offsets
+				if (isFloat32Array(positions.x) && isFloat32Array(positions.y)) {
+					group.xy = positions
+					group.count = positions.count == null ? Math.min(positions.x.length, positions.y.length) : positions.count
+					group.bounds = null
+					group.tree = null
+					if (group.fractSize) positionFractBuffer({ data: new Uint8Array(0), usage: 'dynamic', type: 'float' })
+					group.fractSize = 0
+					if (group.positionSize) positionBuffer({ data: new Uint8Array(0), usage: 'dynamic', type: 'float' })
+					group.positionSize = 0
+
+					// reset marker
+					if (!options.marker && !group.marker) {
+						delete group.marker;
+						options.marker = null;
+					}
+
+					return positions
+				}
+				group.xy = group.xAttr = group.yAttr = group.pieces = null
+
 				// separate buffers for x/y coordinates
 				if (positions.x || positions.y) {
 					if (positions.x.length) {
@@ -517,7 +585,10 @@ Scatter.prototype.update = function (...args) {
 					return positions
 				}
 
-				positions = flatten(positions, 'float64')
+				// typed positions are kept as given: no copy, and the same array
+				// given again is recognised as unchanged
+				let isFloat32 = positions instanceof Float32Array
+				if (!isFloat32 && !(positions instanceof Float64Array)) positions = flatten(positions, 'float64')
 
 				let count = group.count = Math.floor(positions.length / 2)
 				let bounds = group.bounds = count ? getBounds(positions, 2) : null
@@ -560,18 +631,44 @@ Scatter.prototype.update = function (...args) {
 					data: float_data,
 					usage: 'dynamic'
 				})
-				var frac_data = f32.fract32(positions, float_data)
-				positionFractBuffer({
-					data: frac_data,
-					usage: 'dynamic'
-				})
+				group.positionSize = count
 
-				// expand selectionBuffer
-				selectionBuffer({
-					data: new Uint8Array(count),
-					type: 'uint8',
-					usage: 'stream'
-				})
+				// the low half is exactly 0 for every value a float32 holds: it is
+				// uploaded only when some value needs it, otherwise the shader reads
+				// a constant 0 (the same positions at any zoom, half the GPU memory)
+				let fractZero = isFloat32
+				if (!isFloat32) {
+					var frac_data = new Float32Array(count * 2)
+					fractZero = true
+					for (let i = 0, l = frac_data.length; i < l; i++) {
+						let fract = positions[i] - float_data[i]
+						frac_data[i] = fract
+						if (fract !== 0 && fract === fract) fractZero = false
+					}
+				}
+				group.fractZero = fractZero
+				if (fractZero) {
+					if (group.fractSize) positionFractBuffer({ data: new Uint8Array(0), usage: 'dynamic', type: 'float' })
+					group.fractSize = 0
+				}
+				else {
+					positionFractBuffer({
+						data: frac_data,
+						usage: 'dynamic'
+					})
+					group.fractSize = count
+				}
+
+				// release the selection buffer; the next draw with elements
+				// allocates it at the new size
+				if (group.selectionSize) {
+					selectionBuffer({
+						data: new Uint8Array(0),
+						type: 'uint8',
+						usage: 'stream'
+					})
+				}
+				group.selectionSize = 0
 
 				return positions
 			}
@@ -629,7 +726,8 @@ Scatter.prototype.update = function (...args) {
 				let bounds = group.bounds
 
 				// FIXME: why do we need this?
-				if (!bounds) return
+				// ({x, y} typed positions have no bounds: they are drawn in the range given)
+				if (!bounds && !(group.xy && range)) return
 				if (!range) range = bounds
 
 				group.scale = [1 / (range[2] - range[0]), 1 / (range[3] - range[1])]
@@ -725,6 +823,134 @@ Scatter.prototype.update = function (...args) {
 		}
 
 		return group
+	})
+
+	if (hasXY) this.attachXY()
+}
+
+// size in bytes of a GPU segment of {x, y} typed positions (a multiple of 4)
+Scatter.xySegment = 1 << 26
+
+function isFloat32Array (v) {
+	return Object.prototype.toString.call(v) === '[object Float32Array]'
+}
+
+// the {x, y} typed positions an update's options give, if any
+function xyOf (options) {
+	if (!options || typeof options !== 'object' || Array.isArray(options) || ArrayBuffer.isView(options)) return null
+	let p = options.positions !== undefined ? options.positions : options.data !== undefined ? options.data : options.points
+	return p && isFloat32Array(p.x) && isFloat32Array(p.y) ? p : null
+}
+
+function hasPositions (options) {
+	return options === null || (options && typeof options === 'object' && (
+		Array.isArray(options) || ArrayBuffer.isView(options) ||
+		options.positions !== undefined || options.data !== undefined || options.points !== undefined
+	))
+}
+
+// the same data: the same bytes of the same buffers at the same revision,
+// whatever view objects carry them
+function sameXY (a, b) {
+	return !!a && !!b && a.count === b.count && a.rev === b.rev &&
+		a.x.buffer === b.x.buffer && a.x.byteOffset === b.x.byteOffset &&
+		a.y.buffer === b.y.buffer && a.y.byteOffset === b.y.byteOffset
+}
+
+// {x, y} typed positions live in GPU segments: each source ArrayBuffer is cut
+// on a fixed grid of Scatter.xySegment bytes, and a segment holds the bytes of
+// its cell that the views of an update reach. A segment is uploaded when a view
+// needs bytes it does not hold or the revision changed; views of bytes it holds
+// upload nothing. A segment no view reaches is destroyed.
+Scatter.prototype.syncXY = function (groups, args) {
+	let pool = this.xyPool, regl = this.regl, S = Scatter.xySegment
+	let need = new Map(), any = false, rev
+
+	function want (view, count) {
+		let ab = view.buffer, lo = view.byteOffset, hi = lo + count * 4
+		let cells = need.get(ab)
+		if (!cells) need.set(ab, cells = new Map())
+		for (let c = Math.floor(lo / S); c * S < hi; c++) {
+			let a = Math.max(lo, c * S), b = Math.min(hi, (c + 1) * S)
+			let cell = cells.get(c)
+			if (!cell) cells.set(c, { lo: a, hi: b })
+			else {
+				if (a < cell.lo) cell.lo = a
+				if (b > cell.hi) cell.hi = b
+			}
+		}
+	}
+
+	for (let i = 0; i < args.length; i++) {
+		let held = groups[i] && groups[i].xy
+		let p = xyOf(args[i])
+		// options without positions keep the group's
+		if (!p && held && !hasPositions(args[i])) p = held
+		if (!p) continue
+		any = true
+		rev = p.rev
+		let n = p.count == null ? Math.min(p.x.length, p.y.length) : p.count
+		want(p.x, n)
+		want(p.y, n)
+	}
+	if (!any && !pool.size) return false
+
+	pool.forEach((segs, ab) => {
+		let cells = need.get(ab)
+		segs.forEach((seg, c) => {
+			if (cells && cells.has(c)) return
+			seg.buffer.destroy()
+			segs.delete(c)
+		})
+		if (!segs.size) pool.delete(ab)
+	})
+
+	need.forEach((cells, ab) => {
+		let segs = pool.get(ab)
+		if (!segs) pool.set(ab, segs = new Map())
+		cells.forEach((cell, c) => {
+			let seg = segs.get(c)
+			if (seg && seg.rev === rev && cell.lo >= seg.lo && cell.hi <= seg.hi) return
+			let lo = seg && seg.rev === rev ? Math.min(seg.lo, cell.lo) : cell.lo
+			let hi = seg && seg.rev === rev ? Math.max(seg.hi, cell.hi) : cell.hi
+			let data = new Float32Array(ab, lo, (hi - lo) / 4)
+			if (seg) seg.buffer({ data, usage: 'static', type: 'float' })
+			else segs.set(c, seg = { buffer: regl.buffer({ data, usage: 'static', type: 'float' }) })
+			seg.lo = lo
+			seg.hi = hi
+			seg.rev = rev
+		})
+	})
+
+	return true
+}
+
+// where each {x, y} group reads its positions: one piece per run of points
+// whose x and whose y each lie in one segment
+Scatter.prototype.attachXY = function () {
+	let pool = this.xyPool, S = Scatter.xySegment
+
+	this.groups.forEach(group => {
+		let p = group && group.xy
+		if (!p) return
+		let sx = pool.get(p.x.buffer), sy = pool.get(p.y.buffer)
+		let bx = p.x.byteOffset, by = p.y.byteOffset
+		let pieces = [], at = 0, n = group.count
+		while (at < n) {
+			let cx = Math.floor((bx + 4 * at) / S), cy = Math.floor((by + 4 * at) / S)
+			let end = Math.min(n, ((cx + 1) * S - bx) / 4, ((cy + 1) * S - by) / 4)
+			let ex = sx.get(cx), ey = sy.get(cy)
+			pieces.push({
+				at,
+				count: end - at,
+				xAttr: { buffer: ex.buffer, offset: bx + 4 * at - ex.lo, stride: 4 },
+				yAttr: { buffer: ey.buffer, offset: by + 4 * at - ey.lo, stride: 4 }
+			})
+			at = end
+		}
+		group.xAttr = pieces.length ? pieces[0].xAttr : null
+		group.yAttr = pieces.length ? pieces[0].yAttr : null
+		group.pieces = pieces.length > 1 ? pieces : null
 	})
 }
 
@@ -851,19 +1077,70 @@ Scatter.prototype.updatePalette = function (palette) {
 	}, 0, 0)
 }
 
+function destroyGroup (group) {
+	group.sizeBuffer.destroy()
+	group.positionBuffer.destroy()
+	group.positionFractBuffer.destroy()
+	group.colorBuffer.destroy()
+	group.activation.forEach(b => b && b.destroy && b.destroy())
+	group.selectionBuffer.destroy()
+
+	if (group.elements) group.elements.destroy()
+}
+
+// the typed positions array an update's options give, if any
+function typedPositionsOf (options) {
+	if (!options || typeof options !== 'object' || Array.isArray(options) || ArrayBuffer.isView(options)) return null
+	let p = options.positions !== undefined ? options.positions : options.data !== undefined ? options.data : options.points
+	return p && (ArrayBuffer.isView(p) || isFloat32Array(p.x) && isFloat32Array(p.y)) ? p : null
+}
+
+// the groups for an update in which a group's typed positions (the same array
+// object) come in another slot; null when none moved, and the update then works
+// on the slots as before. Groups left over are reused for slots that bring new
+// positions, and destroyed when none is left.
+function rematchGroups (groups, args) {
+	let n = args.length, slot = new Array(n), used = new Array(groups.length), moved = false
+
+	for (let i = 0; i < n; i++) {
+		let p = typedPositionsOf(args[i])
+		if (!p) continue
+		for (let j = 0; j < groups.length; j++) {
+			if (groups[j] && !used[j] && (groups[j].positions === p || sameXY(groups[j].xy, p))) {
+				slot[i] = groups[j]
+				used[j] = true
+				if (j !== i) moved = true
+				break
+			}
+		}
+	}
+	if (!moved) return null
+
+	for (let i = 0; i < n; i++) {
+		if (!slot[i] && i < groups.length && groups[i] && !used[i]) {
+			slot[i] = groups[i]
+			used[i] = true
+		}
+	}
+	let spare = []
+	for (let j = 0; j < groups.length; j++) if (groups[j] && !used[j]) spare.push(groups[j])
+	for (let i = 0; i < n && spare.length; i++) {
+		let o = args[i]
+		if (!slot[i] && o !== undefined && typeof o !== 'function') slot[i] = spare.pop()
+	}
+	spare.forEach(destroyGroup)
+	for (let i = 0; i < n; i++) if (slot[i]) slot[i].id = i
+
+	return slot
+}
+
 // remove unused stuff
 Scatter.prototype.destroy = function () {
-	this.groups.forEach(group => {
-		group.sizeBuffer.destroy()
-		group.positionBuffer.destroy()
-		group.positionFractBuffer.destroy()
-		group.colorBuffer.destroy()
-		group.activation.forEach(b => b && b.destroy && b.destroy())
-		group.selectionBuffer.destroy()
-
-		if (group.elements) group.elements.destroy()
-	})
+	this.groups.forEach(destroyGroup)
 	this.groups.length = 0
+
+	this.xyPool.forEach(segs => segs.forEach(seg => seg.buffer.destroy()))
+	this.xyPool.clear()
 
 	this.paletteTexture.destroy()
 
