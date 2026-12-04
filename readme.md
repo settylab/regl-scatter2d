@@ -99,6 +99,24 @@ scatter.draw(1, 2)
 scatter.draw([1], null, [0])
 ```
 
+### `scatter.drawStride(k, skip?)`, `scatter.drawRange(at, budget, skip?)`, `scatter.lodCount(skip?, counts?)`
+
+Draws for a level of detail that the caller schedules: a preview of every k-th point first, the full picture later in parts.
+
+```js
+// every 8th point (index 0, 8, 16, ...) of every group, through one shared index buffer
+scatter.drawStride(8)
+
+// the full picture, 1e6 points per call, in the order of scatter.draw()
+let at = {g: 0, off: 0}
+while (!scatter.drawRange(at, 1e6)) { /* e.g. wait for the GPU, or for the next frame */ }
+
+// the points the groups hold, or -1 if they cannot be drawn this way (a group with a cluster tree, no 32-bit element indices)
+scatter.lodCount()
+```
+
+`skip` is a sparse array with `true` for groups to leave out; `counts` replaces the count of a group in `lodCount`. The groups drawn in parts are the same GL draws as `scatter.draw()`, so the pixels are the same.
+
 ### `scatter.destroy()`
 
 Dispose scatter instance and associated resources.

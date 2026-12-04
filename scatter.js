@@ -286,6 +286,141 @@ Scatter.prototype.drawItem = function (id, els) {
 	}
 }
 
+// Level of detail at draw time: three calls for a caller that draws a preview of every k-th point
+// first and the full picture later, in parts. `skip` (optional): a sparse array, true for a group to leave out.
+
+// lodCount: the points the groups hold, or -1 when they cannot be drawn by drawStride and drawRange
+// (a group with a cluster tree, or no 32-bit element indices). `counts` (optional, sparse) gives a
+// group's count in place of its own.
+Scatter.prototype.lodCount = function (skip, counts) {
+	let { groups } = this
+	let n = 0
+	if (!this.regl.hasExtension('oes_element_index_uint')) return -1
+	for (let i = 0; i < groups.length; i++) {
+		let group = groups[i]
+		if (!group || (skip && skip[i]) || !(group.count && group.opacity)) continue
+		if (group.tree) return -1
+		n += counts && counts[i] >= 0 ? counts[i] : group.count
+	}
+	return n
+}
+
+// the markers of `items` ({group, over}: a group and the draw props that replace its own), in their
+// order, as drawItem draws them; the circles of consecutive groups go out as one batch
+Scatter.prototype.drawLodItems = function (items) {
+	let circles = []
+	this.regl._refresh()
+	for (let k = 0; k < items.length; k++) {
+		let { group, over } = items[k]
+		if (group.activation[0]) {
+			circles.push(Object.assign({}, group, over, {
+				markerTexture: this.markerTextures[0],
+				activation: group.activation[0]
+			}))
+		}
+		let batch = []
+		for (let i = 1; i < group.activation.length; i++) {
+			if (!group.activation[i] || (group.activation[i] !== true && !group.activation[i].data.length)) continue
+			batch.push(Object.assign({}, group, over, {
+				markerTexture: this.markerTextures[i],
+				activation: group.activation[i]
+			}))
+		}
+		if (batch.length) {
+			if (circles.length) {
+				this.drawCircle(circles)
+				circles = []
+			}
+			this.drawMarker(batch)
+		}
+	}
+	if (circles.length) this.drawCircle(circles)
+}
+
+// drawStride: every k-th point (index 0, k, 2k, ...) of every group, through one static index buffer
+// that all groups share (as long as the longest draw needs, kept until k or that length changes).
+// A group in pieces (its {x, y} positions lie in several segments) is drawn piece by piece: a piece
+// starts at its first point whose index in the group is a multiple of k, by moving where its
+// attributes are read from.
+Scatter.prototype.drawStride = function (k, skip) {
+	let { groups } = this
+	let maxCount = 0
+	let items = []
+	for (let i = 0; i < groups.length; i++) {
+		let group = groups[i]
+		if (!group || (skip && skip[i]) || !(group.count && group.opacity)) continue
+		if (!group.pieces) {
+			let count = Math.ceil(group.count / k)
+			if (count > maxCount) maxCount = count
+			items.push({ group, over: { count, offset: 0 } })
+			continue
+		}
+		for (let j = 0; j < group.pieces.length; j++) {
+			let piece = group.pieces[j]
+			let first = Math.ceil(piece.at / k) * k - piece.at
+			if (first >= piece.count) continue
+			let count = Math.ceil((piece.count - first) / k)
+			if (count > maxCount) maxCount = count
+			items.push({ group, over: {
+				count,
+				offset: 0,
+				at: piece.at + first,
+				xAttr: { buffer: piece.xAttr.buffer, offset: piece.xAttr.offset + 4 * first, stride: 4 },
+				yAttr: { buffer: piece.yAttr.buffer, offset: piece.yAttr.offset + 4 * first, stride: 4 }
+			} })
+		}
+	}
+	if (!items.length) return this
+	if (!this.lodElements || this.lodStride !== k || this.lodLength < maxCount) {
+		let index = new Uint32Array(maxCount)
+		for (let i = 0; i < maxCount; i++) index[i] = i * k
+		if (this.lodElements) this.lodElements.destroy()
+		this.lodElements = this.regl.elements({ data: index, type: 'uint32', primitive: 'points', usage: 'static' })
+		this.lodStride = k
+		this.lodLength = maxCount
+	}
+	for (let i = 0; i < items.length; i++) items[i].over.elements = this.lodElements
+	this.drawLodItems(items)
+	return this
+}
+
+// drawRange: the next `budget` points of the full draw, in the full draw's order. `at` = {g, off}
+// (group index and point offset, {g: 0, off: 0} to start) is moved on. Returns true when every
+// group is drawn.
+Scatter.prototype.drawRange = function (at, budget, skip) {
+	let { groups } = this
+	let items = []
+	while (budget > 0 && at.g < groups.length) {
+		let group = groups[at.g]
+		if (!group || (skip && skip[at.g]) || !(group.count && group.opacity)) {
+			at.g++
+			at.off = 0
+			continue
+		}
+		let count = Math.min(budget, group.count - at.off)
+		if (!group.pieces) items.push({ group, over: { offset: at.off, count } })
+		else {
+			// the points at.off to at.off + count of a group in pieces: the part of each piece that holds them
+			for (let j = 0; j < group.pieces.length; j++) {
+				let piece = group.pieces[j]
+				let from = Math.max(at.off, piece.at)
+				let to = Math.min(at.off + count, piece.at + piece.count)
+				if (to > from) {
+					items.push({ group, over: { offset: from - piece.at, count: to - from, at: piece.at, xAttr: piece.xAttr, yAttr: piece.yAttr } })
+				}
+			}
+		}
+		budget -= count
+		at.off += count
+		if (at.off >= group.count) {
+			at.g++
+			at.off = 0
+		}
+	}
+	if (items.length) this.drawLodItems(items)
+	return at.g >= groups.length
+}
+
 // get options for the marker ids
 Scatter.prototype.getMarkerDrawOptions = function(markerId, group, elements) {
 	let { range, tree, viewport, activation, selectionBuffer, count } = group
@@ -1138,6 +1273,11 @@ function rematchGroups (groups, args) {
 Scatter.prototype.destroy = function () {
 	this.groups.forEach(destroyGroup)
 	this.groups.length = 0
+
+	if (this.lodElements) {
+		this.lodElements.destroy()
+		this.lodElements = null
+	}
 
 	this.xyPool.forEach(segs => segs.forEach(seg => seg.buffer.destroy()))
 	this.xyPool.clear()
