@@ -342,7 +342,11 @@ Scatter.prototype.drawLodItems = function (items) {
 // A group in pieces (its {x, y} positions lie in several segments) is drawn piece by piece: a piece
 // starts at its first point whose index in the group is a multiple of k, by moving where its
 // attributes are read from.
-Scatter.prototype.drawStride = function (k, skip) {
+// A translucent group is drawn with a higher opacity, so that the preview is as dense as the full
+// picture: k points of alpha a on one pixel cover 1 - (1 - a)^k of it, and the one point that stands
+// for them gets that alpha. This holds where the points left out lie like the points kept. A group of
+// alpha 1 is drawn as it is. `plain` (optional): true draws every group as it is.
+Scatter.prototype.drawStride = function (k, skip, plain) {
 	let { groups } = this
 	let maxCount = 0
 	let items = []
@@ -379,9 +383,33 @@ Scatter.prototype.drawStride = function (k, skip) {
 		this.lodStride = k
 		this.lodLength = maxCount
 	}
-	for (let i = 0; i < items.length; i++) items[i].over.elements = this.lodElements
+	for (let i = 0; i < items.length; i++) {
+		let { group, over } = items[i]
+		over.elements = this.lodElements
+		if (plain) continue
+		let alpha = this.lodAlpha(group) * group.opacity
+		if (alpha > 0 && alpha < 1) over.opacity = group.opacity * (1 - Math.pow(1 - alpha, k)) / alpha
+	}
 	this.drawLodItems(items)
 	return this
+}
+
+// the alpha of the fill of a group, 0 to 1: of its one color, or the mean over its points (kept until
+// the group gets other colors)
+Scatter.prototype.lodAlpha = function (group) {
+	let { palette } = this
+	let color = group.color
+	if (group.lodAlphaOf === color) return group.lodAlphaValue
+	let alpha
+	if (color.length) {
+		let sum = 0
+		for (let i = 0; i < color.length; i++) sum += palette[color[i] * 4 + 3]
+		alpha = sum / (255 * color.length)
+	}
+	else alpha = palette[color * 4 + 3] / 255
+	group.lodAlphaOf = color
+	group.lodAlphaValue = alpha
+	return alpha
 }
 
 // drawRange: the next `budget` points of the full draw, in the full draw's order. `at` = {g, off}
