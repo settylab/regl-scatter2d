@@ -101,12 +101,12 @@ function Scatter (regl, options) {
 				stride: 8,
 				offset: 4
 			},
-			xFract: (ctx, prop) => prop.xAttr ? { constant: [0, 0] } : {
+			xFract: (ctx, prop) => prop.xAttr || prop.fractZero ? { constant: [0, 0] } : {
 				buffer: prop.positionFractBuffer,
 				stride: 8,
 				offset: 0
 			},
-			yFract: (ctx, prop) => prop.yAttr ? { constant: [0, 0] } : {
+			yFract: (ctx, prop) => prop.yAttr || prop.fractZero ? { constant: [0, 0] } : {
 				buffer: prop.positionFractBuffer,
 				stride: 8,
 				offset: 4
@@ -326,7 +326,17 @@ Scatter.prototype.getMarkerDrawOptions = function(markerId, group, elements) {
 			let id = elements[i]
 			data[id] = mask ? mask[id] : 1
 		}
-		selectionBuffer.subdata(data)
+		// the selection buffer is allocated on the first draw with elements,
+		// not with every positions update
+		if (group.selectionSize !== count) {
+			selectionBuffer({
+				data: data,
+				type: 'uint8',
+				usage: 'stream'
+			})
+			group.selectionSize = count
+		}
+		else selectionBuffer.subdata(data)
 	}
 
 	for (let l = lod.length; l--;) {
@@ -517,7 +527,10 @@ Scatter.prototype.update = function (...args) {
 					return positions
 				}
 
-				positions = flatten(positions, 'float64')
+				// typed positions are kept as given: no copy, and the same array
+				// given again is recognised as unchanged
+				let isFloat32 = positions instanceof Float32Array
+				if (!isFloat32 && !(positions instanceof Float64Array)) positions = flatten(positions, 'float64')
 
 				let count = group.count = Math.floor(positions.length / 2)
 				let bounds = group.bounds = count ? getBounds(positions, 2) : null
@@ -560,18 +573,43 @@ Scatter.prototype.update = function (...args) {
 					data: float_data,
 					usage: 'dynamic'
 				})
-				var frac_data = f32.fract32(positions, float_data)
-				positionFractBuffer({
-					data: frac_data,
-					usage: 'dynamic'
-				})
 
-				// expand selectionBuffer
-				selectionBuffer({
-					data: new Uint8Array(count),
-					type: 'uint8',
-					usage: 'stream'
-				})
+				// the low half is exactly 0 for every value a float32 holds: it is
+				// uploaded only when some value needs it, otherwise the shader reads
+				// a constant 0 (the same positions at any zoom, half the GPU memory)
+				let fractZero = isFloat32
+				if (!isFloat32) {
+					var frac_data = new Float32Array(count * 2)
+					fractZero = true
+					for (let i = 0, l = frac_data.length; i < l; i++) {
+						let fract = positions[i] - float_data[i]
+						frac_data[i] = fract
+						if (fract !== 0 && fract === fract) fractZero = false
+					}
+				}
+				group.fractZero = fractZero
+				if (fractZero) {
+					if (group.fractSize) positionFractBuffer({ data: new Uint8Array(0), usage: 'dynamic', type: 'float' })
+					group.fractSize = 0
+				}
+				else {
+					positionFractBuffer({
+						data: frac_data,
+						usage: 'dynamic'
+					})
+					group.fractSize = count
+				}
+
+				// release the selection buffer; the next draw with elements
+				// allocates it at the new size
+				if (group.selectionSize) {
+					selectionBuffer({
+						data: new Uint8Array(0),
+						type: 'uint8',
+						usage: 'stream'
+					})
+				}
+				group.selectionSize = 0
 
 				return positions
 			}
