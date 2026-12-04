@@ -99,7 +99,7 @@ scatter.draw(1, 2)
 scatter.draw([1], null, [0])
 ```
 
-### `scatter.drawStride(k, skip?)`, `scatter.drawRange(at, budget, skip?)`, `scatter.lodCount(skip?, counts?)`
+### `scatter.drawStride(k, skip?, plain?)`, `scatter.drawRange(at, budget, skip?)`, `scatter.lodCount(skip?, counts?)`
 
 Draws for a level of detail that the caller schedules: a preview of every k-th point first, the full picture later in parts.
 
@@ -116,6 +116,8 @@ scatter.lodCount()
 ```
 
 `skip` is a sparse array with `true` for groups to leave out; `counts` replaces the count of a group in `lodCount`. The groups drawn in parts are the same GL draws as `scatter.draw()`, so the pixels are the same.
+
+`drawStride` draws a translucent group with a higher opacity, so that the preview is as dense as the full picture: a point of alpha `a` that stands for `k` points gets the alpha `1 - (1 - a)^k`. This is exact where the `k` points cover the same pixels, and an estimate elsewhere. A group with colors of different alpha takes their mean. A group of alpha 1 does not change. Pass `plain = true` to draw every k-th point as it is.
 
 ### `scatter.destroy()`
 

@@ -229,8 +229,38 @@ t('level of detail draws: drawRange in parts and drawStride give the pixels of t
 	var thin = read()
 	t.ok(drawn(thin) < drawn(plain), 'the strided picture is thinner')
 	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.drawStride(4, null, true)
+	t.ok(same(read(), thin), 'drawStride(4, null, true) equals draw() of every 4th element')
+
+	scatter.destroy()
+
+	// a group of alpha 1: drawStride(4) leaves it as it is
+	scatter = createScatter(regl)
+	scatter.update([groups[2]])
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.draw(every(250, 4))
+	var opaque = read()
+	regl.clear({ color: [0, 0, 0, 0] })
 	scatter.drawStride(4)
-	t.ok(same(read(), thin), 'drawStride(4) equals draw() of every 4th element')
+	t.ok(drawn(opaque) > 50 && same(read(), opaque), 'drawStride(4) equals draw() of every 4th element for a group of alpha 1')
+	scatter.destroy()
+
+	// 16 points of alpha .05 on one place: every 4th point with the opacity of 4 gives the color of all 16
+	var n = 16, k = 4, one = new Float32Array(2 * n).fill(.5)
+	scatter = createScatter(regl)
+	scatter.update([{ positions: one, size: 40, color: [1, 0, 0, .05], range: [0, 0, 1, 1] }])
+	var center = () => { var px = regl.read({ x: regl._gl.drawingBufferWidth >> 1, y: regl._gl.drawingBufferHeight >> 1, width: 1, height: 1 }); return px[3] }
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.draw()
+	var full = center()
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.drawStride(k)
+	var preview = center()
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.drawStride(k, null, true)
+	var plainPreview = center()
+	t.ok(full > 100 && Math.abs(preview - full) <= 8, 'drawStride(4) of a translucent group is as dense as the full draw: ' + preview + ' against ' + full)
+	t.ok(plainPreview < full / 2, 'the plain strided draw is lighter: ' + plainPreview)
 
 	scatter.destroy()
 	regl.clear({ color: [0, 0, 0, 0] })
