@@ -205,3 +205,122 @@ t('single point')
 t('no-boundaries')
 
 t('cluster with external buffer')
+
+t('typed positions: the same pixels as plain arrays, and no second upload', async t => {
+	var random = seed('typed')
+	var n = 1500, sizes = [1000, 500]
+	var X = new Float32Array(n), Y = new Float32Array(n)
+	for (var i = 0; i < n; ++i) { X[i] = random(); Y[i] = random() }
+	var style = g => ({
+		size: 6,
+		color: [[1, 0, 0, .6], [0, 0, 1, .6]][g],
+		range: [-.1, -.1, 1.1, 1.1]
+	})
+	// the two groups as plain arrays, as interleaved typed arrays and as views of X and Y
+	var from = [0, 1000]
+	var interleaved = (g, Type) => {
+		var a = new Type(2 * sizes[g])
+		for (var i = 0; i < sizes[g]; ++i) { a[2 * i] = X[from[g] + i]; a[2 * i + 1] = Y[from[g] + i] }
+		return a
+	}
+	var plain = [0, 1].map(g => Object.assign({ positions: Array.from(interleaved(g, Float32Array)) }, style(g)))
+	var f32 = [0, 1].map(g => Object.assign({ positions: interleaved(g, Float32Array) }, style(g)))
+	var f64 = [0, 1].map(g => Object.assign({ positions: interleaved(g, Float64Array) }, style(g)))
+	var views = rev => [0, 1].map(g => Object.assign({ positions: {
+		x: X.subarray(from[g], from[g] + sizes[g]),
+		y: Y.subarray(from[g], from[g] + sizes[g]),
+		count: sizes[g],
+		rev: rev
+	} }, style(g)))
+
+	// bytes of float data that go to the GPU
+	var gl = regl._gl, uploaded = 0
+	var bufferData = gl.bufferData, bufferSubData = gl.bufferSubData
+	gl.bufferData = function (target, data) {
+		if (data instanceof Float32Array) uploaded += data.byteLength
+		return bufferData.apply(this, arguments)
+	}
+	gl.bufferSubData = function (target, offset, data) {
+		if (data instanceof Float32Array) uploaded += data.byteLength
+		return bufferSubData.apply(this, arguments)
+	}
+	var picture = (scatter, args) => {
+		regl.clear({ color: [0, 0, 0, 0] })
+		scatter.draw.apply(scatter, args || [])
+		return regl.read()
+	}
+	var same = (a, b) => { for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true }
+	var drawn = a => { var k = 0; for (var i = 3; i < a.length; i += 4) if (a[i]) k++; return k }
+	var every = (count, k) => { var out = []; for (var i = 0; i < count; i += k) out.push(i); return out }
+	var elements = [every(1000, 3), every(500, 3)]
+
+	// plain arrays
+	var scatter = createScatter(regl)
+	uploaded = 0
+	scatter.update(plain)
+	t.equal(uploaded, 8 * n, 'plain arrays of float32 values upload no low half')
+	var expected = picture(scatter)
+	var expectedElements = picture(scatter, elements)
+	t.ok(drawn(expected) > 1000, 'the plain draw draws')
+	scatter.update([plain[1], plain[0]])
+	var expectedReordered = picture(scatter)
+	t.notOk(same(expectedReordered, expected), 'the order of the groups shows')
+	scatter.destroy()
+
+	// Float32Array: no low half, nothing uploaded when the same arrays come again or in another order
+	scatter = createScatter(regl)
+	uploaded = 0
+	scatter.update(f32)
+	t.equal(uploaded, 8 * n, 'a Float32Array uploads 8 bytes a point')
+	t.ok(same(picture(scatter), expected), 'Float32Array positions give the same pixels')
+	uploaded = 0
+	scatter.update(f32)
+	scatter.update([f32[1], f32[0]])
+	t.equal(uploaded, 0, 'the same arrays, also reordered, upload nothing')
+	t.ok(same(picture(scatter), expectedReordered), 'reordered groups give the pixels of reordered plain arrays')
+	scatter.destroy()
+
+	// Float64Array of float32 values: no low half either; other doubles keep it
+	scatter = createScatter(regl)
+	uploaded = 0
+	scatter.update(f64)
+	t.equal(uploaded, 8 * n, 'float32-exact doubles upload no low half')
+	t.ok(same(picture(scatter), expected), 'Float64Array positions give the same pixels')
+	uploaded = 0
+	scatter.update([{ positions: [0.1, 0.2, 0.3, 0.4] }, null])
+	t.equal(uploaded, 32, 'doubles that a float32 cannot hold keep the low half')
+	scatter.destroy()
+
+	// {x, y} views of one buffer per axis: one upload per axis, and never again for the same bytes
+	scatter = createScatter(regl)
+	uploaded = 0
+	scatter.update(views())
+	t.equal(uploaded, 8 * n, '{x, y} uploads x and y once')
+	t.ok(same(picture(scatter), expected), '{x, y} positions give the same pixels')
+	t.ok(same(picture(scatter, elements), expectedElements), '{x, y} positions draw elements alike')
+	uploaded = 0
+	scatter.update(views())
+	scatter.update([{ color: 'red' }, { size: 3 }])
+	scatter.update(views().reverse())
+	t.equal(uploaded, 0, 'new views of the same bytes, a style update and a reorder upload nothing')
+	scatter.update(views(2).reverse())
+	t.equal(uploaded, 8 * n, 'a new rev uploads again')
+	scatter.destroy()
+
+	// small segments: every group is drawn in pieces
+	var segment = createScatter.xySegment
+	createScatter.xySegment = 1024
+	scatter = createScatter(regl)
+	uploaded = 0
+	scatter.update(views())
+	t.equal(uploaded, 8 * n, 'segments upload every byte once')
+	t.ok(same(picture(scatter), expected), 'pieces give the same pixels')
+	t.ok(same(picture(scatter, elements), expectedElements), 'pieces draw elements alike')
+	scatter.destroy()
+	createScatter.xySegment = segment
+
+	gl.bufferData = bufferData
+	gl.bufferSubData = bufferSubData
+	regl.clear({ color: [0, 0, 0, 0] })
+	t.end()
+})
