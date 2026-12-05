@@ -180,6 +180,93 @@ t('large values precision M1 mac (plotly/plotly.js Issue #6820)', async t => {
 	t.end()
 })
 
+t('level of detail draws: drawRange in parts and drawStride give the pixels of the plain draws', async t => {
+	var random = seed('lod')
+	var groups = [1000, 501, 250].map((n, g) => {
+		var positions = new Float32Array(2 * n)
+		for (var i = 0; i < 2 * n; ++i) positions[i] = random()
+		return {
+			positions: positions,
+			size: 6,
+			color: [[1, 0, 0, .6], [0, 0, 1, .6], [0, .5, 0, 1]][g],
+			range: [-.1, -.1, 1.1, 1.1]
+		}
+	})
+	var read = () => regl.read()
+	var same = (a, b) => { for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true }
+	var drawn = a => { var n = 0; for (var i = 3; i < a.length; i += 4) if (a[i]) n++; return n }
+	var every = (n, k) => { var out = []; for (var i = 0; i < n; i += k) out.push(i); return out }
+
+	var scatter = createScatter(regl)
+	scatter.update(groups)
+
+	t.equal(scatter.lodCount(), 1751)
+	t.equal(scatter.lodCount([false, true]), 1250)
+	t.equal(scatter.lodCount(null, [100]), 851)
+
+	// the full picture in parts of 700 points, cutting inside groups
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.draw()
+	var plain = read()
+	t.ok(drawn(plain) > 1000, 'the plain draw draws')
+	regl.clear({ color: [0, 0, 0, 0] })
+	var at = { g: 0, off: 0 }, parts = 1
+	while (!scatter.drawRange(at, 700)) parts++
+	t.equal(parts, 3)
+	t.ok(same(read(), plain), 'drawRange in parts equals draw()')
+
+	// a group left out
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.draw(0, 2)
+	var two = read()
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.drawRange({ g: 0, off: 0 }, Infinity, [false, true])
+	t.ok(same(read(), two), 'drawRange with a group skipped equals draw() of the others')
+
+	// every 4th point: the plain draw of those elements against drawStride
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.draw(every(1000, 4), every(501, 4), every(250, 4))
+	var thin = read()
+	t.ok(drawn(thin) < drawn(plain), 'the strided picture is thinner')
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.drawStride(4, null, true)
+	t.ok(same(read(), thin), 'drawStride(4, null, true) equals draw() of every 4th element')
+
+	scatter.destroy()
+
+	// a group of alpha 1: drawStride(4) leaves it as it is
+	scatter = createScatter(regl)
+	scatter.update([groups[2]])
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.draw(every(250, 4))
+	var opaque = read()
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.drawStride(4)
+	t.ok(drawn(opaque) > 50 && same(read(), opaque), 'drawStride(4) equals draw() of every 4th element for a group of alpha 1')
+	scatter.destroy()
+
+	// 16 points of alpha .05 on one place: every 4th point with the opacity of 4 gives the color of all 16
+	var n = 16, k = 4, one = new Float32Array(2 * n).fill(.5)
+	scatter = createScatter(regl)
+	scatter.update([{ positions: one, size: 40, color: [1, 0, 0, .05], range: [0, 0, 1, 1] }])
+	var center = () => { var px = regl.read({ x: regl._gl.drawingBufferWidth >> 1, y: regl._gl.drawingBufferHeight >> 1, width: 1, height: 1 }); return px[3] }
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.draw()
+	var full = center()
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.drawStride(k)
+	var preview = center()
+	regl.clear({ color: [0, 0, 0, 0] })
+	scatter.drawStride(k, null, true)
+	var plainPreview = center()
+	t.ok(full > 100 && Math.abs(preview - full) <= 8, 'drawStride(4) of a translucent group is as dense as the full draw: ' + preview + ' against ' + full)
+	t.ok(plainPreview < full / 2, 'the plain strided draw is lighter: ' + plainPreview)
+
+	scatter.destroy()
+	regl.clear({ color: [0, 0, 0, 0] })
+	t.end()
+})
+
 t('unsnapped elements render')
 
 t('snapped elements render')
